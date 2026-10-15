@@ -1,10 +1,12 @@
 package das.tools.weather.gui;
 
 import das.tools.weather.entity.ForecastWeatherResponse;
+import das.tools.weather.entity.current.WeatherAirQuality;
 import das.tools.weather.entity.current.WeatherCurrent;
 import das.tools.weather.entity.forecast.WeatherAstro;
 import das.tools.weather.entity.forecast.WeatherDay;
 import das.tools.weather.entity.forecast.WeatherDayForecast;
+import das.tools.weather.exceptions.WeatherDataException;
 import das.tools.weather.gui.color.ColorElement;
 import das.tools.weather.gui.color.ColorEngineFactory;
 import das.tools.weather.service.*;
@@ -28,6 +30,7 @@ import net.rgielen.fxweaver.core.FxWeaver;
 import net.rgielen.fxweaver.core.FxmlView;
 import org.springframework.stereotype.Component;
 
+import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -51,6 +54,7 @@ public class GuiControllerImpl implements GuiController {
     private final CommonUtilsService commonUtils;
     private final UptimeService uptimeService;
     private final CbwmService cbwmService;
+    private boolean isLoading = false;
 
     @FXML private AnchorPane root;
     @FXML private HBox airQualityBox;
@@ -286,13 +290,14 @@ public class GuiControllerImpl implements GuiController {
 
     private void fillAirQuality(WeatherCurrent current) {
         String MSG_AIR_QUALITY = "Idx=%d, CO=%.1f, NO2=%.1f, O3=%.1f, SO2=%.1f";
-        int colorIndex = current.getAirQuality().getIndex();
+        WeatherAirQuality airQuality = current.getAirQuality() != null ? current.getAirQuality() : new WeatherAirQuality();
+        int colorIndex = airQuality.getIndex();
         lbAirQuality.setText(String.format(MSG_AIR_QUALITY,
                 colorIndex,
-                current.getAirQuality().getCo(),
-                current.getAirQuality().getNo2(),
-                current.getAirQuality().getO3(),
-                current.getAirQuality().getSo2())
+                airQuality.getCo(),
+                airQuality.getNo2(),
+                airQuality.getO3(),
+                airQuality.getSo2())
         );
         Tooltip tooltip = getTooltip(
                 String.format(localizeService.getLocalizedResource("airQuality.tooltip"), lbAirQuality.getText()) +
@@ -331,8 +336,9 @@ public class GuiControllerImpl implements GuiController {
     }
 
     private void fillLocation(WeatherCurrent current) {
-        String updateDate = current.getLastUpdate().split(" ")[0];
-        String updateTime = current.getLastUpdate().split(" ")[1];
+        String[] lastUpdate = String.valueOf(current.getLastUpdate()).split(" ", 2);
+        String updateDate = lastUpdate[0];
+        String updateTime = lastUpdate.length > 1 ? lastUpdate[1] : "";
         lbLocation.setText(String.format(localizeService.getLocalizedResource("label.location.text"),
                 this.dataHolder.getResponse().getLocation().getName(),
                 updateDate,
@@ -408,7 +414,7 @@ public class GuiControllerImpl implements GuiController {
         float pressureMb = commonUtils.getCorrectedPressureValue(current.getPressureMb());
         double pressureMmHg = millibarToMmHg(pressureMb);
         lbPressure.setText(String.format("%.0f mmHg", pressureMmHg));
-        int pressureCorrection = Integer.parseInt(configService.getConfigStringValue(GuiConfigService.GUI_PRESSURE_CORRECTION_KEY));
+        int pressureCorrection = configService.getConfigIntValue(GuiConfigService.GUI_PRESSURE_CORRECTION_KEY);
         String correctionText = (pressureCorrection != 0) ? String.format(localizeService.getLocalizedResource("pressure.tooltip.corrected"), pressureCorrection) : "";
         Tooltip tooltip = getTooltip(String.format(localizeService.getLocalizedResource("pressure.tooltip") + correctionText,
                 pressureMmHg, pressureMb));
@@ -595,7 +601,7 @@ public class GuiControllerImpl implements GuiController {
         String moonPhase = currentAstro.getMoonPhase();
         String moonPhaseLocalized = MOON_PHASES.get(getMoonPhaseAcronim(moonPhase));
         lbMoonRise.setText(getProperlyFormattedTime(currentAstro.getMoonRise()));
-        imgMoonPhase.setImage(new Image(getMoonPhaseImageName(moonPhase)));
+        imgMoonPhase.setImage(getResourceImage(getMoonPhaseImageName(moonPhase)));
         lbMoonPhase.setText(moonPhaseLocalized);
         lbMoonSet.setText(getProperlyFormattedTime(currentAstro.getMoonSet()));
         Tooltip moonPhaseTooltip = getTooltip(moonPhaseLocalized);
@@ -621,7 +627,16 @@ public class GuiControllerImpl implements GuiController {
     }
 
     private String getMoonPhaseAcronim(String phase) {
-        return phase.toLowerCase().replace(" ", "-");
+        return phase == null ? "" : phase.trim().toLowerCase().replace(" ", "-");
+    }
+
+    private Image getResourceImage(String path) {
+        URL url = getClass().getResource(path);
+        if (url == null) {
+            log.warn("Image resource '{}' not found", path);
+            return null;
+        }
+        return new Image(url.toExternalForm());
     }
 
     private void showConfigWindow() {
@@ -635,6 +650,10 @@ public class GuiControllerImpl implements GuiController {
     }
 
     private void showForecastWindow() {
+        if (this.dataHolder.getResponse() == null) {
+            log.info("Forecast window couldn't be shown: weather data hasn't been loaded yet");
+            return;
+        }
         ForecastController controller = fxWeaver.loadController(ForecastControllerImpl.class);
         controller.setWindowIcon(((Stage) root.getScene().getWindow()).getIcons().get(0));
         controller.setData(this.dataHolder.getResponse());
@@ -647,8 +666,7 @@ public class GuiControllerImpl implements GuiController {
 
     @Override
     public void updateWeatherData() {
-        long updateInterval = Long.parseLong(configService.getConfigStringValue(GuiConfigService.GUI_CONFIG_UPDATE_INTERVAL_KEY,
-                configService.getDefaultConfigValue(GuiConfigService.GUI_CONFIG_UPDATE_INTERVAL_KEY)));
+        long updateInterval = configService.getConfigLongValue(GuiConfigService.GUI_CONFIG_UPDATE_INTERVAL_KEY);
         if (updateInterval < MINIMAL_UPDATE_INTERVAL) {
             updateInterval = MINIMAL_UPDATE_INTERVAL;
             if (log.isDebugEnabled()) log.debug("Update Interval corrected to {} msec.", MINIMAL_UPDATE_INTERVAL);
@@ -658,11 +676,7 @@ public class GuiControllerImpl implements GuiController {
         long msecsAfterUpdateData = Math.abs(Instant.now().getEpochSecond() - lastUpdated) * 1000;
         if (log.isDebugEnabled()) log.debug("after last data updated spent {} msec.", msecsAfterUpdateData);
         if (msecsAfterUpdateData >= updateInterval) {
-            try {
-                loadDataWithProgress();
-            } finally {
-                btUpdate.setDisable(false);
-            }
+            loadDataWithProgress();
         } else {
             log.info("Update Weather Data has been called but weather doesn't updated due to update interval doesn't reached yet.");
             if (log.isDebugEnabled()) log.debug("Update Weather Data has been called but after last data updated spent only {} msec " +
@@ -687,65 +701,105 @@ public class GuiControllerImpl implements GuiController {
 
     @Override
     public void updateWeatherDataForce() {
-        try {
-            loadDataWithProgress();
-        } finally {
-            btUpdate.setDisable(false);
-        }
+        loadDataWithProgress();
     }
 
+    // Must be called on the FX Application Thread only
     private void loadDataWithProgress() {
+        if (isLoading) {
+            log.info("Weather data is loading already, the new update request is skipped");
+            return;
+        }
+        isLoading = true;
         if (pb.progressProperty().isBound()) pb.progressProperty().unbind();
-        final Task<Void> loadDataTask = getLoadingTask();
+        final Task<RemoteDataHolder> loadDataTask = getLoadingTask();
         pb.progressProperty().bind(loadDataTask.progressProperty());
+        btUpdate.setDisable(true);
+        pb.setVisible(true);
 
         Thread thread = new Thread(loadDataTask, "progress-thread");
         thread.setDaemon(true);
         thread.start();
     }
 
-    private Task<Void> getLoadingTask() {
-        final Task<Void> task = new Task<Void>() {
+    private void finishLoading() {
+        isLoading = false;
+        pb.setVisible(false);
+        btUpdate.setDisable(false);
+    }
+
+    private Task<RemoteDataHolder> getLoadingTask() {
+        // The task works with local data only and doesn't touch any UI controls:
+        // loaded data is published into the dataHolder on the FX Application Thread when the task succeeded
+        final Task<RemoteDataHolder> task = new Task<RemoteDataHolder>() {
             @Override
-            protected Void call() throws Exception {
+            protected RemoteDataHolder call() throws Exception {
                 final int MAX_VALUE = 100;
-                btUpdate.setDisable(true);
-                pb.setVisible(true);
                 updateProgress(10, MAX_VALUE);
-                dataHolder.setResponse(weatherService.getForecastWeather());
+                ForecastWeatherResponse response = weatherService.getForecastWeather();
+                WeatherDayForecast[] dayForecasts = response.getForecast().getDayForecast();
                 updateProgress(20, MAX_VALUE);
                 Thread.sleep(10);
-                dataHolder.setImage(weatherService.getWeatherIcon(dataHolder.getResponse().getCurrent().getCondition().getCode(), dataHolder.getResponse().getCurrent().isDay()));
-                dataHolder.setLastUpdatedTimestamp(Instant.now());
+                Image image = weatherService.getWeatherIcon(response.getCurrent().getCondition().getCode(), response.getCurrent().isDay());
                 updateProgress(30, MAX_VALUE);
                 Thread.sleep(10);
-                dataHolder.setImageForecast1(weatherService.getWeatherIcon(
-                        dataHolder.getResponse().getForecast().getDayForecast()[1].getDay().getCondition().getCode(), true));
+                Image imageForecast1 = weatherService.getWeatherIcon(dayForecasts[1].getDay().getCondition().getCode(), true);
                 updateProgress(40, MAX_VALUE);
                 Thread.sleep(10);
-                dataHolder.setImageForecast2(weatherService.getWeatherIcon(
-                        dataHolder.getResponse().getForecast().getDayForecast()[2].getDay().getCondition().getCode(), true));
+                Image imageForecast2 = weatherService.getWeatherIcon(dayForecasts[2].getDay().getCondition().getCode(), true);
                 updateProgress(60, MAX_VALUE);
                 Thread.sleep(10);
                 updateProgress(80, MAX_VALUE);
                 Thread.sleep(10);
                 updateProgress(MAX_VALUE, MAX_VALUE);
                 Thread.sleep(MAX_VALUE);
-                pb.setVisible(false);
-                btUpdate.setDisable(false);
-                return null;
+                return RemoteDataHolder.builder()
+                        .response(response)
+                        .image(image)
+                        .imageForecast1(imageForecast1)
+                        .imageForecast2(imageForecast2)
+                        .lastUpdatedTimestamp(Instant.now())
+                        .build();
             }
         };
-        task.setOnSucceeded(e -> updateControls());
-        task.setOnFailed(e -> {
-            pb.setVisible(false);
-            btUpdate.setDisable(false);
-            alertService.showError(task.getException().getCause().getLocalizedMessage()
-                            .replaceAll("; ","\n")
-                            .replaceAll(": ", ":\n"),
-                    "");
+        task.setOnSucceeded(e -> {
+            finishLoading();
+            RemoteDataHolder loaded = task.getValue();
+            dataHolder.setResponse(loaded.getResponse());
+            dataHolder.setImage(loaded.getImage());
+            dataHolder.setImageForecast1(loaded.getImageForecast1());
+            dataHolder.setImageForecast2(loaded.getImageForecast2());
+            dataHolder.setLastUpdatedTimestamp(loaded.getLastUpdatedTimestamp());
+            try {
+                updateControls();
+            } catch (RuntimeException ex) {
+                log.error("Error displaying weather data: ", ex);
+                alertService.showError(localizeService.getLocalizedResource("alert.ex.header.error"), getErrorMessage(ex));
+            }
         });
+        task.setOnFailed(e -> {
+            finishLoading();
+            Throwable ex = task.getException();
+            if (ex instanceof WeatherDataException) {
+                alertService.showError(((WeatherDataException) ex).getHeader(), ex.getMessage());
+            } else {
+                log.error("Error loading weather data: ", ex);
+                alertService.showError(getErrorMessage(ex)
+                                .replaceAll("; ","\n")
+                                .replaceAll(": ", ":\n"),
+                        "");
+            }
+        });
+        task.setOnCancelled(e -> finishLoading());
         return task;
+    }
+
+    private static String getErrorMessage(Throwable ex) {
+        Throwable cause = ex;
+        while (cause.getCause() != null && cause.getCause() != cause && cause.getLocalizedMessage() == null) {
+            cause = cause.getCause();
+        }
+        return cause.getLocalizedMessage() != null ? cause.getLocalizedMessage() : cause.getClass().getSimpleName();
     }
 
     public static double millibarToMmHg(float mbar) {
