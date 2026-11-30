@@ -50,6 +50,7 @@ public class WeatherServiceImpl implements WeatherService {
         map.put(1006, 119);
         map.put(1009, 122);
         map.put(1030, 143);
+        map.put(1036, 149);
         map.put(1063, 176);
         map.put(1066, 179);
         map.put(1069, 182);
